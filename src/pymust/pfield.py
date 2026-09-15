@@ -225,13 +225,14 @@ def pfield(x: np.ndarray, y: np.ndarray, z: np.ndarray, delaysTX: np.ndarray, pa
         ElevationFocusing = True
         assert x.shape == y.shape and y.shape == z.shape, 'X, Y, and Z must be of same size.'
 
+    noDirectivity = options.get('noDirectivity', False)
     #
     #assert len(delaysTX.shape) == 2., 'G. Bernardino: DELAYS must be a single row array. Multiline transmit still not  implemented in Python.'
     
     #Check the transmit delays
     assert utils.isnumeric(delaysTX) and all(delaysTX[~np.isnan(delaysTX)]>=0),  'DELAYS must be a nonnegative array.'
 
-    NumberOfElements = delaysTX.shape[1]
+    NumberOfElements = delaysTX.shape[1] if len(delaysTX.shape) == 2 else delaysTX.shape[0]
     # Note: param.Nelements can be required in other functions of the
     #       Matlab Ultrasound Toolbox
     if 'Nelements' in param:
@@ -760,9 +761,12 @@ def pfield(x: np.ndarray, y: np.ndarray, z: np.ndarray, delaysTX: np.ndarray, pa
 
             
         #%-- Directivity (if frequency-dependent)
-        if isFFD: #% isFFD = true -> frequency-dependent directivity
+        if isFFD and not noDirectivity: #% isFFD = true -> frequency-dependent directivity
             DIR = kw*SegLength/2*sinT
             DIR = mysinc(DIR)
+
+        elif noDirectivity:
+            DIR = np.ones_like(sinT)
 
             
         #%-- Radiation patterns of the single elements

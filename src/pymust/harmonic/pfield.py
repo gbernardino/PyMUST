@@ -13,6 +13,51 @@ from .. import pfield3
 
 import logging
 
+def compute_convolution_green_function(k, P1_SPECT, P02_SPECT_compact, fs, pixel_size, D_kernel, is3D, param, dtype_complex):
+
+    D_kernel_effective = D_kernel
+
+    w = 2* np.pi * fs[k]
+    k_wave = w / param.c
+    # Compute the Green's function
+    if not is3D:
+        N, M = D_kernel_effective.shape
+        G = np.zeros((N, M), dtype=dtype_complex)
+        N_2 = (N+1)//2
+        M_2 = (M+1)//2
+        is_odd_N = N % 2
+        is_odd_M = M % 2
+        # TODO: can still reduce to half of it, since the upper and lower diagonals are the same
+        kD_first_quarter = k_wave * D_kernel_effective[:N_2, :M_2]
+        far_field = kD_first_quarter > 100  # Approximate maximal erorr of 0.1%
+        near_field = np.logical_not(far_field)
+        kD_far_field = kD_first_quarter[far_field]
+        kD_near_field = kD_first_quarter[near_field]
+
+        G[:N_2, :M_2][near_field] = (1j / 4 * scipy.special.hankel1(0, kD_near_field)).astype(dtype_complex)
+        G[:N_2, :M_2][far_field] = (1j / 4 * np.exp(1j * (kD_far_field - np.pi/4) ) * (np.sqrt((2/np.pi /kD_far_field)))).astype(dtype_complex)
+
+        # For far field, use the exponential approximation
+        # G = np.exp(1j * k_wave * r) / (4 * np.pi * r)
+
+        G[:N_2, M_2:] =  G[:N_2, :M_2 -is_odd_M][:, ::-1]
+        G[N_2: :] = G[:N_2 -is_odd_N, : ][::-1, :]
+    else:
+        G  =  np.exp(1j * k_wave * D_kernel_effective) / (4 * np.pi * D_kernel_effective) # 3D Green's function
+    G *= pixel_size
+    kwa = param.attenuation / 8.69 * (w / (2 * np.pi)) / 1e6 * 1e2
+    # Apply attenuation
+    G *= np.exp(-kwa * D_kernel_effective)
+
+    # Convolve
+    P1_conv = scipy.signal.fftconvolve(P02_SPECT_compact[...,k],G, mode='same')  #GB: Important, you don't  need to make the P02 smaller, but G!
+
+    # Multiply by a frequency-dependent factor and scale by grid spacing.
+    P1_SPECT[...,k] = (w / 2) ** 2 * P1_conv #  *dz if 3D ; Important, you don't  need to make the P02 smaller, but G!
+
+
+
+
 def pfield(bounds: np.ndarray, delaysTX: np.ndarray,
         param: utils.Param, options: utils.Options = None, 
         doublePrecision: bool = False, debug: bool = False,
@@ -30,7 +75,7 @@ def pfield(bounds: np.ndarray, delaysTX: np.ndarray,
         xbound = bounds[0]
         ybound = bounds[1]
         zbound = bounds[2]
-
+    logging.debug(f"Bounds: {xbound}, {zbound}")
     # Ensure auxiliary_returns is a set of str
     if isinstance(auxiliary_returns, str):
         auxiliary_returns = {auxiliary_returns}
@@ -50,8 +95,9 @@ def pfield(bounds: np.ndarray, delaysTX: np.ndarray,
 
     c = param.c
     lambda_ = param.c / param.fc
+    logging.debug("Starting to compute P0")
     if not is3D:
-        _, _, IDX = linear_pfield(np.array([1e-6]), None, np.array([1e-6]), delaysTX, param)
+        _, _, IDX = linear_pfield(np.array([1e-6]), None,  np.array([1e-6]), delaysTX, param, options = options)
         fs = param.f[IDX]
     else:
         _, _, IDX = pfield3(np.array([1e-6]).reshape(1,1,1), 
@@ -59,18 +105,27 @@ def pfield(bounds: np.ndarray, delaysTX: np.ndarray,
                             np.array([1e-6]).reshape(1,1,1),
                             delaysTX, param, options=options)
         fs = param.f[IDX]
+    logging.debug("Finished computing P0")
 
-    if not isinstance(xbound, np.ndarray):
-        xbound = np.array([-4e-2,4e-2]) # in m
-    if not isinstance(zbound, np.ndarray):
-        zbound = np.array([lambda_/2,10e-2]) # in m
-    elif zbound[0] < lambda_/2:
+    #
+    #if not isinstance(xbound, np.ndarray):
+    #    xbound = np.array([-4e-2,4e-2]) # in m
+    #if not isinstance(zbound, np.ndarray):
+    #    zbound = np.array([lambda_/2,10e-2]) # in m
+    if zbound[0] < lambda_/2:
         zbound[0] = lambda_/2
 
     Nx = np.ceil(2*range_matlab(xbound)/min(c/fs))
     Nz = np.ceil(2*range_matlab(zbound)/min(c/fs))
+
+    gridScalingFactor =  options.get('gridScalingFactor', 1)
+    Nx *= gridScalingFactor
+    Nz *= gridScalingFactor
+
     Nx = round(Nx / 2) * 2 + 1
     Nz = round(Nz / 2) * 2 + 1
+    print(Nx, Nz)
+
     if is3D:
         Ny = np.ceil(2*range_matlab(ybound)/min(c/fs))
         Ny = round(Ny / 2) * 2 + 1
@@ -159,40 +214,10 @@ def pfield(bounds: np.ndarray, delaysTX: np.ndarray,
     if is3D:
         pixel_size *= dy
 
+
     for k, w  in enumerate(ws_P02): # NOTE Could be parallelized
-        logging.debug (f"New itertion {k}/{len(ws_P02)}, angular freq = {w}")
-
-        if reducedKernel and not is3D:
-            nPointsKeep = DR/(param.attenuation * dx *fs[k]/1e4) # dx is in m, fs is in Hz, attenuation is in dB/cm/MHz
-            D_kernel_effective, kernel_xbound, kernel_ybound = reduceSizeKernel(D_kernel, nPointsKeep)
-            xslice = slice(kernel_xbound[0], kernel_xbound[1])
-            zslice = slice(kernel_ybound[0], kernel_ybound[1])
-        else:
-            D_kernel_effective = D_kernel
-            xslice = slice(None)
-            zslice = slice(None)
-            yslice = slice(None) 
-
-        k_wave = w / c
-        # Compute the Green's function
-        if not is3D:
-            G = (1j / 4 * scipy.special.hankel1(0, k_wave * D_kernel_effective)).astype(dtype_complex)
-        else:
-            G  =  np.exp(1j * k_wave * D_kernel_effective) / (4 * np.pi * D_kernel_effective) # 3D Green's function
-        G *= pixel_size
-        kwa = param.attenuation / 8.69 * (w / (2 * np.pi)) / 1e6 * 1e2
-        # Apply attenuation
-        G *= np.exp(-kwa * D_kernel_effective)
-        if is3D:
-            # Reduce the size of the kernel if needed
-            G = G[xslice, yslice, zslice]
-        else:
-            G =  G[xslice, zslice]
-        # Convolve
-        P1_conv = scipy.signal.fftconvolve(P02_SPECT_compact[...,k],G, mode='same')  #GB: Important, you don't  need to make the P02 smaller, but G!
-
-        # Multiply by a frequency-dependent factor and scale by grid spacing.
-        P1_SPECT[...,k] = (w / 2) ** 2 * P1_conv #  *dz if 3D ; Important, you don't  need to make the P02 smaller, but G!
+        logging.debug (f"New iteration {k}/{len(ws_P02)}, angular freq = {w}")
+        compute_convolution_green_function(k, P1_SPECT, P02_SPECT_compact, fs, pixel_size, D_kernel, is3D, param, dtype_complex)
 
     P1 = np.linalg.norm(P1_SPECT, axis = -1)
 
@@ -239,3 +264,51 @@ def reduceSizeKernel(kernel, nPointsKeep = 50):
         xbound = (int(mid_x - nPointsKeep//2), int(mid_x + nPointsKeep//2))
         ybound = (int(mid_y - nPointsKeep//2), int(mid_y + nPointsKeep//2))
         return kernel[xbound[0]:xbound[1], ybound[0]:ybound[1]], xbound, ybound
+
+
+def getAutomaticBounds2D(param, txdel, dbThresh = -10, n_pixels_boundary= 5,  growthFactor = 1.5, dbThreshPfield= -2 ):
+    """
+    Automatically obtain the x and z bounds for a pfield 
+    """
+    dx = param.c / param.fc * 10 # Pixel spacing of ~10 waves. TODO: make sure it is a good assumption
+
+    options = pymust.utils.Options()
+    options.dBThresh = -dbThreshPfield
+    widthTransducer = param.pitch * param.Nelements
+
+
+    x_range = growthFactor * np.array([-widthTransducer/2, widthTransducer/2])
+    z_range = growFactor * np.array([0, widthTransducer])
+    change = True
+
+    while change:
+        change = False
+        # GB TODO: no need to have a rectangular grid for getting the bounds... 
+        Nx = int(np.ceil(np.diff(x_range)[0] / dx))
+        Nz = int(np.ceil(np.diff(z_range)[0] / dx))
+        x = np.linspace(x_range[0], x_range[1], Nx)
+        z = np.linspace(z_range[0], z_range[1], Nz)
+        X, Z = np.meshgrid(x, z)
+        P1, _, _ = pymust.pfield(X, None, Z, txdel, param, options = options)
+        P1_db = to_decibel(P1)
+        P1_db_th_z, P1_db_th_x = np.where(P1_db > dbThresh)
+
+        # Check if they are near the boundary
+        if np.any(P1_db_th_x < n_pixels_boundary) and  not np.isclose(x_range[0], 0):
+            x_range[0] *= growthFactor
+            change = True
+        if np.any(P1_db_th_x > Nx - n_pixels_boundary) and  not np.isclose(x_range[1], 0):
+            x_range[1] *= growthFactor
+            change = True
+        if np.any(P1_db_th_z < n_pixels_boundary) and  not np.isclose(z_range[0], 0):
+            z_range[0] *= growthFactor
+            change = True
+        if np.any(P1_db_th_z > Nz - n_pixels_boundary) and  not np.isclose(z_range[1], 0):
+            z_range[1] *= growthFactor
+            change = True
+
+    # Last check
+    z_range= np.array([z[np.min(P1_db_th_z)] -n_pixels_boundary*dx, z[np.max(P1_db_th_z)] + n_pixels_boundary * dx])
+    x_range= np.array([x[np.min(P1_db_th_x)] -n_pixels_boundary*dx, x[np.max(P1_db_th_x)] + n_pixels_boundary * dx])
+
+    return x_range, z_range
